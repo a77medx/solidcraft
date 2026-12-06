@@ -512,6 +512,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
+        || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -532,6 +533,10 @@ fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
     let _tool_window = ToolWindow::enter(app);
     crate::extrude_face_snap::set(None);
+    // Plane Along Path's handle owns the pointer only where this frame draws it.
+    if let Some(d) = app.dialog.as_mut() {
+        d.path_plane_grip = None;
+    }
     // While OK computes, the inputs hold what it computes: no arrow to drag, no box to type in.
     if app.applying.is_some() {
         return;
@@ -705,6 +710,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         && let Some(bs) = proj.to_screen(base)
     {
         draw(app, ui, painter, proj, &mut d, base, bs, dir);
+    } else if matches!(d.kind, Kind::PathPlane { .. }) {
+        // A path the box has no anchor for (a 3D sketch wire) still gets its handle (#26900).
+        let focus = take_focus(ui.ctx(), &mut d);
+        draw_path_plane(app, ui, painter, proj, &mut d, None, focus);
     }
     app.dialog = Some(d);
     // The placement handles (a Single hole's among them), over the depth arrow's stem: a press
@@ -1022,6 +1031,12 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // and the angle box stays beside it for typing an exact value (#17290).
     if matches!(d.kind, Kind::AnglePlane { .. }) {
         draw_angle_plane(app, ui, painter, proj, d, bs, focus);
+        return;
+    }
+    // Plane Along Path: a handle on the path slides the plane along it, and the position box
+    // stays beside it for typing an exact value (#26900).
+    if matches!(d.kind, Kind::PathPlane { .. }) {
+        draw_path_plane(app, ui, painter, proj, d, Some(bs), focus);
         return;
     }
     // A box is placed after all arrows are drawn, so it clears the other direction too.
@@ -3586,6 +3601,163 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
     value_box(ui, "Angle", angle, box_at, focus || dragging, place);
 }
 
+/// How many even steps of position a Plane Along Path's handle samples its path in.
+const PATH_PLANE_STEPS: u32 = 64;
+
+/// The samples a Plane Along Path's handle stands on, kept for one path, chain, component and
+/// model in one slot for the window, so memory stays bounded. The model is held weakly: it is
+/// not kept alive for this, and while the slot holds it no later model can take its place in
+/// memory and match by chance. A path that gave no samples is kept too.
+#[derive(Clone)]
+struct PathPlaneSamples {
+    path: solidcraft_engine::doc::construct::GeoRef,
+    chain: bool,
+    /// The component of the plane edited, whose frame a saved edge's point is in.
+    component: u64,
+    world: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    samples: Option<std::sync::Arc<Vec<(f64, Vec3)>>>,
+}
+
+/// Where a Plane Along Path's handle can stand: the point on its path at each of
+/// [`PATH_PLANE_STEPS`] even steps of position, with the position, as the saved plane reads
+/// the path (Tangent chain included). The path is resolved once per path, chain and model, and
+/// the answer kept in the context's memory.
+fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<std::sync::Arc<Vec<(f64, Vec3)>>> {
+    use solidcraft_engine::doc::construct::GeoRef;
+    let Kind::PathPlane { sketch, chain, .. } = &d.kind else { return None };
+    // A reopened plane keeps its saved edge, name included, until another is picked.
+    let saved = d
+        .extra
+        .get("path")
+        .and_then(|saved| serde_json::from_value::<GeoRef>(saved.clone()).ok())
+        .filter(|saved| matches!(saved, GeoRef::Edge { .. }));
+    let path = match d.inputs.first()?.items.first()? {
+        Sel::Edge { point, .. } => saved.clone().unwrap_or(GeoRef::Edge { at: *point, name: None }),
+        Sel::SketchCurve { id, sketch: named } => GeoRef::SketchCurve { sketch: named.or(*sketch)?, curve: id.clone() },
+        _ => return None,
+    };
+    let component = d.editing.and_then(|(id, _)| app.session.doc.feature(id)).map_or(0, |f| f.component);
+    let world = crate::open_meshing::session_world(&app.session);
+    let slot = egui::Id::unique("sc_path_plane_samples");
+    if let Some(kept) = ctx.data(|m| m.get_temp::<PathPlaneSamples>(slot))
+        && kept.path == path
+        && kept.chain == *chain
+        && kept.component == component
+        && std::sync::Weak::ptr_eq(&kept.world, &std::sync::Arc::downgrade(&world))
+    {
+        return kept.samples;
+    }
+    // The saved edge's point is in its plane's component's frame, and the handle reads the
+    // model placed in the world.
+    let mut found = path.clone();
+    if saved.is_some()
+        && component != 0
+        && let GeoRef::Edge { at, .. } = &mut found
+    {
+        *at = solidcraft_engine::doc::apply_point(&crate::dialogs::feature_frame(&app.session, component), *at);
+    }
+    let positions: Vec<f64> = (0..=PATH_PLANE_STEPS).map(|k| f64::from(k) / f64::from(PATH_PLANE_STEPS)).collect();
+    let samples = solidcraft_engine::doc::construct::along_path_points(&app.session.doc, &world, &found, *chain, &positions)
+        .ok()
+        .filter(|s| s.len() > 1)
+        .map(std::sync::Arc::new);
+    let kept = PathPlaneSamples { path, chain: *chain, component, world: std::sync::Arc::downgrade(&world), samples: samples.clone() };
+    ctx.data_mut(|m| m.insert_temp(slot, kept));
+    samples
+}
+
+/// The point on the screen path `screen` (position, point) at position `t`, between the two
+/// samples either side of it.
+fn path_point_at(screen: &[(f64, Pos2)], t: f64) -> Option<Pos2> {
+    let (first, last) = (screen.first()?, screen.last()?);
+    if t <= first.0 {
+        return Some(first.1);
+    }
+    screen
+        .windows(2)
+        .find_map(|w| {
+            let [(a, pa), (b, pb)] = w else { return None };
+            (t <= *b && b > a).then(|| *pa + (*pb - *pa) * (((t - a) / (b - a)) as f32))
+        })
+        .or(Some(last.1))
+}
+
+/// The position on the screen path `screen` nearest `pointer`: the nearest point of the
+/// nearest of its segments, as a position between that segment's two samples.
+fn path_position_near(screen: &[(f64, Pos2)], pointer: Pos2) -> Option<f64> {
+    let mut best: Option<(f32, f64)> = None;
+    for w in screen.windows(2) {
+        let [(a, pa), (b, pb)] = w else { continue };
+        // The screen helpers the other handles find the pointer on a segment with.
+        let gap = to_segment(pointer, *pa, *pb);
+        if gap.is_finite() && best.is_none_or(|(old, _)| gap < old) {
+            best = Some((gap, a + (b - a) * f64::from(crate::view_pick::seg_param(pointer, *pa, *pb))));
+        }
+    }
+    best.map(|(_, t)| t).filter(|t| t.is_finite())
+}
+
+/// Plane Along Path: the handle that slides the plane along its path (#26900). The path is drawn
+/// faintly so its run is seen; dragging the handle moves it to the point of the path nearest
+/// the pointer, in steps of 0.01 unless the manipulators run free. The position box sits beside
+/// the handle (beside the pick at `bs` while there is none) for typing an exact value.
+fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, bs: Option<Pos2>, focus: bool) {
+    let samples = path_plane_samples(app, ui.ctx(), d);
+    let Kind::PathPlane { t, .. } = &mut d.kind else { return };
+    let before = t.clone();
+    let mut handle = None;
+    // A position the plane refuses (outside 0 to 1) shows no handle.
+    let now = crate::length_input::eval(&app.session.doc, t, ValueKind::Unitless).ok().filter(|v| (0.0..=1.0).contains(v));
+    if let (Some(samples), Some(now)) = (samples, now) {
+        let screen: Vec<(f64, Pos2)> =
+            samples.iter().filter_map(|(s, p)| proj.to_screen(*p).filter(|q| q.x.is_finite() && q.y.is_finite()).map(|q| (*s, q))).collect();
+        if screen.len() > 1
+            && let Some(at) = path_point_at(&screen, now)
+        {
+            let tokens = Tokens::get();
+            painter
+                .add(egui::Shape::line(screen.iter().map(|(_, q)| *q).collect(), Stroke::new(1.0, tokens.origin_plane_edge.linear_multiply(0.35))));
+            crate::scenario::publish_handle("path_plane", at);
+            let grip = egui::Rect::from_center_size(at, vec2(20.0, 20.0));
+            let response = crate::motion::handle(ui, grip, egui::Id::unique("sc_path_plane_handle"), egui::Sense::DRAG);
+            let hot = response.hovered() || response.dragged();
+            let color = if hot { tokens.accent } else { tokens.manipulator };
+            painter.circle(at, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
+            if hot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if response.dragged() {
+                // A handle drag, not a click: its release picks nothing and it is one undo step.
+                crate::tool_modifiers::set_manipulator_dragging(true);
+            }
+            // Only a moved pointer writes: a press that has not moved keeps what was typed.
+            if response.dragged()
+                && response.drag_delta() != egui::Vec2::ZERO
+                && let Some(pointer) = response.interact_pointer_pos()
+                && let Some(moved) = path_position_near(&screen, pointer)
+            {
+                let digits: usize = if crate::tool_modifiers::manipulator_free() { 5 } else { 2 };
+                *t = format!("{moved:.digits$}").trim_end_matches('0').trim_end_matches('.').to_string();
+            }
+            handle = Some((at, grip));
+        }
+    }
+    // A box over a handle takes the press meant for the handle (#6608): the box moves aside.
+    let mut place = box_place(app, proj);
+    if let Some((end, _)) = handle {
+        place.handles = Some(egui::Rect::from_center_size(end, vec2(28.0, 28.0)));
+    }
+    let dragging = *t != before;
+    // While the typed position has no handle (half typed, or past an end), the box stays where
+    // the handle last was, so it keeps the keyboard.
+    let box_at = handle.map(|(at, _)| at).or(d.path_plane_box).or(bs);
+    if let Some(box_at) = box_at {
+        value_box(ui, "Position (0 to 1)", t, box_at + vec2(16.0, -30.0), focus || dragging, place);
+    }
+    d.path_plane_grip = handle.map(|(_, grip)| grip);
+    d.path_plane_box = box_at;
+}
+
 fn revolve_convention(d: &Dialog) -> solidcraft_engine::doc::RevolveConvention {
     d.extra
         .get("convention")
@@ -4442,6 +4614,26 @@ mod tests {
         let side_by_side = egui::Rect::from_min_size(egui::pos2(560.0, 340.0), egui::vec2(280.0, 24.0));
         let kept = clear_of_dialog(side_by_side, BoxPlace { dialog: Some(dialog), view: Some(view), handles: Some(handles), ..Default::default() });
         assert!(!kept.intersects(handles), "the box {kept:?} still covers the handles {handles:?}");
+    }
+
+    #[test]
+    fn the_path_plane_handle_reads_and_finds_positions_along_its_screen_path() {
+        // An L on the screen: right from (0, 0) to (100, 0) for positions 0 to 0.5, then down to
+        // (100, 100) for 0.5 to 1 (#26900).
+        let path = [(0.0, egui::pos2(0.0, 0.0)), (0.5, egui::pos2(100.0, 0.0)), (1.0, egui::pos2(100.0, 100.0))];
+        assert_eq!(path_point_at(&path, 0.25), Some(egui::pos2(50.0, 0.0)));
+        assert_eq!(path_point_at(&path, 0.75), Some(egui::pos2(100.0, 50.0)));
+        // Past either end, the handle stays on that end.
+        assert_eq!(path_point_at(&path, -1.0), Some(egui::pos2(0.0, 0.0)));
+        assert_eq!(path_point_at(&path, 2.0), Some(egui::pos2(100.0, 100.0)));
+        // The pointer finds the nearest point of the nearest segment, as a position between that
+        // segment's samples, and off an end it finds that end.
+        assert_eq!(path_position_near(&path, egui::pos2(50.0, -20.0)), Some(0.25));
+        assert_eq!(path_position_near(&path, egui::pos2(130.0, 50.0)), Some(0.75));
+        assert_eq!(path_position_near(&path, egui::pos2(-30.0, -30.0)), Some(0.0));
+        // A path of fewer than two samples has no segment to find a position on.
+        assert_eq!(path_position_near(&path[..1], egui::pos2(0.0, 0.0)), None);
+        assert_eq!(path_point_at(&[], 0.5), None);
     }
 }
 

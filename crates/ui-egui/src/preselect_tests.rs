@@ -4556,6 +4556,43 @@ fn plane_at_angle_from_one_sketch_line_turns_with_the_handle() {
     assert!(n.x.abs() < 1e-6 && (n.y - n.z).abs() < 1e-6 && n.y.abs() > 0.7 && plane.origin.dist(Vec3::new(30.0, 0.0, 0.0)) < 1e-6, "{plane:?}");
 }
 
+/// Plane Along Path's handle (#26900) stands on the path where the plane does, and dragging it
+/// slides the plane along the path in steps of 0.01: dropped over (30.3, 0, 0) on the box's front
+/// edge (40 long), the position rounds to the hundredth there, 0.76 of the way (0.24 from the
+/// edge's other end), and the plane made stands at (30.4, 0, 0). The release keeps the pick.
+#[test]
+fn plane_along_path_slides_with_the_handle() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.start("construct.plane.along_path");
+    h.frames(2);
+    let edge = Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(20.0, 0.0, 0.0) };
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![edge.clone()];
+    h.frames(4);
+    let mut at = |q: serde_json::Value| {
+        let r = h.call("ui.at", q)["result"].clone();
+        egui::pos2(r[0].as_f64().unwrap() as f32, r[1].as_f64().unwrap() as f32)
+    };
+    let (handle, middle) = (at(json!({"handle":"path_plane"})), at(json!({"world":[20,0,0]})));
+    assert!(handle.distance(middle) < 2.0, "the handle stands at {handle:?}, not at the edge's middle {middle:?}");
+    h.step(&json!({"drag":[{"handle":"path_plane"},{"world":[30.3,0,0]}]})).unwrap();
+    let Some(d) = h.app.dialog.as_ref() else { panic!("the dialog stays open") };
+    let Kind::PathPlane { t, .. } = &d.kind else { panic!("{:?}", d.kind) };
+    assert!(t == "0.76" || t == "0.24", "the drag wrote the position in steps of 0.01: {t}");
+    assert_eq!(d.inputs[0].items, vec![edge], "the release picks nothing");
+    let commands = apply_commands(&h.app, d).unwrap();
+    let (cmd, params) = commands.into_iter().next().unwrap();
+    h.app.dialog = None;
+    let id = h.app.run(&cmd, params).unwrap()["feature"].as_u64().unwrap();
+    let plane = solidcraft_engine::view::construction_planes(&h.app.session)
+        .into_iter()
+        .find(|(fid, _, _)| *fid == id)
+        .map(|(_, _, pl)| pl)
+        .expect("the plane");
+    assert!(plane.origin.dist(Vec3::new(30.4, 0.0, 0.0)) < 1e-6, "{plane:?}");
+}
+
 /// Plane at Angle from a body edge alone (#20233) puts its angle box beside the edge, as a picked
 /// plane does: the plane is measured from a face the engine finds, so there is no handle to drag.
 #[test]
