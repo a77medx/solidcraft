@@ -1577,6 +1577,44 @@ fn face_surface_at(ctx: &Ctx, g: &GeoRef) -> Result<FaceSurface> {
     }
 }
 
+/// The most faces a tangent plane placed by a point walks across smooth edges on each change: a
+/// body of more (a fine faceted import) is read on the picked face alone.
+const TANGENT_POINT_FACES: usize = 10_000;
+
+/// A plane tangent to the picked `face` where the point `point_ref` is (#26900). The point must
+/// lie on the face, or else on a face joined to it across smooth edges, within the tolerance a
+/// body's edges are drawn to (so a point along an intersection edge, which runs along its drawn
+/// points, still counts). The plane touches that face at its exact point nearest the point, with
+/// the face's exact normal there. Across a smooth seam both faces give the same plane, so the
+/// plane follows the point round a smooth side without a jump. A point past a sharp edge, or off
+/// the faces, is refused rather than touched on a face it is not on.
+fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plane> {
+    let GeoRef::Face { at: pick, name } = face else {
+        return Err(bad("the plane touches a body's face where the point is: pick a face"));
+    };
+    let p = point(ctx, point_ref)?;
+    let (b, picked, _) = face_of(ctx.st, *pick, name)?;
+    let reach = (b.body.size() * 1e-3).max(1e-3);
+    let touch = |f: usize| -> Result<Option<Plane>> {
+        let Some(c) = kernel::point_closest(p, &b.body, kernel::Members::Faces(&[f]))?.filter(|c| c.distance <= reach) else { return Ok(None) };
+        let n = b.body.face_normal_at(f, c.to)?.ok_or_else(|| bad("the face has no normal where the point is"))?;
+        Plane::from_normal(c.to, n).map(Some).ok_or_else(|| bad("degenerate plane"))
+    };
+    if let Some(plane) = touch(picked)? {
+        return Ok(plane);
+    }
+    if b.body.face_count() <= TANGENT_POINT_FACES {
+        let faces = kernel::tangent_face_chain_of_faces(&b.body, &[picked], solidcraft_geom::TANGENT_CHAIN)?;
+        // A face the kernel cannot measure is passed over, not the whole search.
+        if let Some(plane) = faces.into_iter().filter(|&f| f != picked).find_map(|f| touch(f).ok().flatten()) {
+            return Ok(plane);
+        }
+    }
+    Err(bad(
+        "the point is not on the picked face or a face joined smoothly to it, so the plane has no face to touch there: pick the face the point is on, or move the point back onto it",
+    ))
+}
+
 /// The point of face `face` of `b` nearest `at` and the face's unit normal there, both exact:
 /// the kernel's closest point on the face as it is trimmed ([`kernel::point_closest`]) and its
 /// normal at that point ([`kernel::Body::face_normal_at`]), out of the material or, on a
@@ -1781,7 +1819,11 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (pa, pb, pc) = (point(ctx, a)?, point(ctx, b)?, point(ctx, c)?);
             kernel::datum::plane_through_points(pa, pb, pc).map_err(|e| worded(Asked::ThreePoints, e))
         }
-        PlaneRef::Tangent { face, at, reference, angle } => {
+        PlaneRef::Tangent { reference: Some(_), point: Some(_), .. } => {
+            Err(bad("a point places the plane where it touches, and a reference turns it: give one or the other"))
+        }
+        PlaneRef::Tangent { face, point: Some(at), .. } => tangent_at_point(ctx, face, at),
+        PlaneRef::Tangent { face, at, reference, angle, point: None } => {
             let s = match touched_surface(ctx, face)? {
                 Touched::Surface(s) => s,
                 // Any other curved face: where it is nearest the point, with its normal there.
@@ -2000,9 +2042,10 @@ impl PlaneRef {
             | PlaneRef::SquareToLine { line: a, point: b } => vec![a.as_mut(), b.as_mut()],
             PlaneRef::Perpendicular { plane, line } => vec![plane.as_mut(), line.as_mut()],
             PlaneRef::ThreePoints { a, b, c } => vec![a.as_mut(), b.as_mut(), c.as_mut()],
-            PlaneRef::Tangent { face, reference, .. } => {
+            PlaneRef::Tangent { face, reference, point, .. } => {
                 let mut v = vec![face.as_mut()];
                 v.extend(reference.as_deref_mut());
+                v.extend(point.as_deref_mut());
                 v
             }
             PlaneRef::AlongPath { path, .. } => vec![path.as_mut()],
